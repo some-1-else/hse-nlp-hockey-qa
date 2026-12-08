@@ -14,3 +14,5 @@ __pycache__/
 /data/benchmark/
 /experiments/runs/
 /experiments/cache/
+# Примеры test-вопросов и ответов содержат материалы закрытого корпуса
+/docs/PRESENTATION_MATERIALS.md

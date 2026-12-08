@@ -88,12 +88,39 @@ def _overlap(source: dict, ev: dict) -> bool:
     )
 
 
+def _evidence_dcg(sources: list[dict], evidence: list[dict]) -> float:
+    """Discount each increase in maximum one-to-one evidence coverage at its rank."""
+    adjacency = []
+    seen_chunks = set()
+    for src in sources:
+        chunk_id = src.get("chunk_id")
+        if chunk_id is not None and chunk_id in seen_chunks:
+            adjacency.append([])
+            continue
+        if chunk_id is not None:
+            seen_chunks.add(chunk_id)
+        adjacency.append([j for j, ev in enumerate(evidence) if _overlap(src, ev)])
+    matched = {}  # evidence index -> source index
+
+    def augment(source_index: int, seen: set[int]) -> bool:
+        for ev_index in adjacency[source_index]:
+            if ev_index in seen:
+                continue
+            seen.add(ev_index)
+            if ev_index not in matched or augment(matched[ev_index], seen):
+                matched[ev_index] = source_index
+                return True
+        return False
+
+    return sum(1 / math.log2(i + 2) for i in range(len(sources)) if augment(i, set()))
+
+
 def retrieval_metrics(sources: list[dict], evidence: list[dict], k: int) -> dict:
     top = sources[:k]
     rel = [any(_overlap(s, e) for e in evidence) for s in top]
     covered = [any(_overlap(s, e) for s in top) for e in evidence]
     first = next((i for i, r in enumerate(rel, 1) if r), None)
-    dcg = sum(1 / math.log2(i + 1) for i, r in enumerate(rel, 1) if r)
+    dcg = _evidence_dcg(top, evidence)
     idcg = sum(1 / math.log2(i + 1) for i in range(1, min(len(evidence), k) + 1))
     return {
         "hit_at_1": float(bool(rel[:1] and rel[0])),

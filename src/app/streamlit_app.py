@@ -6,6 +6,7 @@ Streamlit-приложение блока 4: демо-ассистент + св�
 from __future__ import annotations
 
 import sys
+import os
 from pathlib import Path
 
 # чтобы `src` импортировался, даже если streamlit запущен не из корня
@@ -17,11 +18,12 @@ import pandas as pd
 import streamlit as st
 
 from src.assistants import REGISTRY, create_assistant
+from src.benchmark.config import RESULTS_DIR
 from src.benchmark.llm import LLMError
 from dotenv import load_dotenv
 load_dotenv()
 
-RESULTS_CSV = ROOT / "experiments" / "results" / "summary_long.csv"
+RESULTS_CSV = (RESULTS_DIR if os.environ.get("BENCH_RESULTS_DIR") else ROOT / "experiments" / "final_results") / "summary_long.csv"
 EXAMPLES_MD = ROOT / "data" / "benchmark" / "work" / "examples_for_slides.md"
 
 ASSISTANT_LABELS = {
@@ -210,6 +212,13 @@ def bench_tab() -> None:
         format_func=lambda d: DATASET_LABELS.get(d, d),
     )
     ds_df = sub[sub["dataset_id"] == dataset_id]
+
+    coverage_columns = ["assistant_id", "n", "expected", "generation_errors", "evaluation_errors",
+                        "technical_errors", "success_rate"]
+    if all(column in ds_df.columns for column in coverage_columns):
+        st.subheader("Полнота и технические ошибки")
+        st.dataframe(ds_df[coverage_columns].drop_duplicates(subset="assistant_id"),
+                     use_container_width=True, hide_index=True)
 
     pivot = ds_df.pivot_table(
         index="assistant_id",

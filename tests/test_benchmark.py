@@ -7,6 +7,7 @@ import os
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 try:
@@ -18,7 +19,7 @@ from src.benchmark.build import build_release
 from src.benchmark.config import LLMConfig
 from src.benchmark.corpus import Corpus, read_jsonl, write_jsonl
 from src.benchmark.judge import Judge
-from src.benchmark.llm import LLMClient, LLMError, extract_json
+from src.benchmark.llm import LLMClient, LLMError, LLMFormatError, LLMTransientError, extract_json
 from src.benchmark.metrics import aggregate, compute_example_metrics, is_refusal, normalize_answer, retrieval_metrics
 from src.benchmark.review import export_csv, import_csv
 from src.benchmark.runner import run
@@ -152,6 +153,146 @@ def _verified_set(corpus: Corpus) -> list[dict]:
 
 
 class BuildRunTests(CorpusTests):
+    def test_strict_resume_after_interruption(self):
+        out = Path(self.tmp.name) / "resume-release"
+        build_release(self.corpus, _verified_set(self.corpus), {}, out, require_review=False)
+        runs = Path(self.tmp.name) / "resume-runs"
+
+        class Interrupted:
+            uses_retrieval = False
+            def __init__(self, fail):
+                self.calls = 0
+                self.fail = fail
+            def answer(self, question, *, top_k):
+                self.calls += 1
+                if self.fail and self.calls == 2:
+                    raise LLMError("HTTP 429")
+                return {"status": "abstained", "answer": "Нет данных"}
+
+        first, second = Interrupted(True), Interrupted(False)
+        kw = dict(assistant_spec="x", assistant_id="a", datasets=["factual"], split="dev", corpus=self.corpus,
+                  judge=Judge(FakeClient()), release_dir=out, runs_dir=runs, run_id="resume")
+        with patch.dict(os.environ, {"BENCH_STRICT_RUN": "1"}):
+            with self.assertRaises(SystemExit):
+                run(**kw, assistant_obj=first)
+            self.assertEqual(len(read_jsonl(runs / "resume" / "predictions.jsonl")), 1)
+            result = run(**kw, assistant_obj=second)
+        self.assertEqual(second.calls, 2)
+        self.assertEqual(result["datasets"]["factual"]["n"], 3)
+        self.assertEqual(len(read_jsonl(runs / "resume" / "predictions.jsonl")), 3)
+
+    def test_strict_resume_counts_format_failure(self):
+        out = Path(self.tmp.name) / "format-release"
+        build_release(self.corpus, _verified_set(self.corpus), {}, out, require_review=False)
+        runs = Path(self.tmp.name) / "format-runs"
+
+        class Assistant:
+            uses_retrieval = False
+            calls = 0
+
+            def answer(self, question, *, top_k):
+                self.calls += 1
+                if self.calls == 1:
+                    raise LLMFormatError("invalid format")
+                return {"status": "abstained", "answer": "Нет данных"}
+
+        assistant = Assistant()
+        kwargs = dict(assistant_spec="x", assistant_id="a", datasets=["factual"], split="dev", corpus=self.corpus,
+                      judge=Judge(FakeClient()), release_dir=out, runs_dir=runs, run_id="format",
+                      assistant_obj=assistant)
+        with patch.dict(os.environ, {"BENCH_STRICT_RUN": "1"}):
+            result = run(**kwargs)
+            self.assertEqual(run(**kwargs), result)
+        self.assertEqual(assistant.calls, 3)
+        rows = read_jsonl(runs / "format" / "predictions.jsonl")
+        self.assertEqual(rows[0]["technical_error"], "llm_format")
+        self.assertNotIn("response", rows[0])
+        agg = result["datasets"]["factual"]
+        self.assertEqual((agg["expected"], agg["successful"], agg["technical_errors"]), (3, 2, 1))
+
+    def test_strict_judge_failure_and_recovery_without_generation(self):
+        out = Path(self.tmp.name) / "judge-release"
+        build_release(self.corpus, _verified_set(self.corpus), {}, out, require_review=False)
+        runs = Path(self.tmp.name) / "judge-runs"
+
+        class Assistant:
+            uses_retrieval = False
+            calls = 0
+
+            def answer(self, question, *, top_k):
+                self.calls += 1
+                return {"status": "answered", "answer": "Две минуты"}
+
+        class FlakyJudge(Judge):
+            fail = "fatal"
+
+            def correctness(self, example, answer):
+                if self.fail == "fatal":
+                    raise LLMError("HTTP 429")
+                if self.fail == "format":
+                    raise LLMFormatError("bad JSON")
+                return {"score": 2}
+
+        assistant, judge = Assistant(), FlakyJudge(FakeClient())
+        kwargs = dict(assistant_spec="x", assistant_id="a", datasets=["factual"], split="dev", corpus=self.corpus,
+                      judge=judge, release_dir=out, runs_dir=runs, run_id="judge", assistant_obj=assistant)
+        with patch.dict(os.environ, {"BENCH_STRICT_RUN": "1"}):
+            with self.assertRaisesRegex(SystemExit, "HTTP 429"):
+                run(**kwargs)
+            self.assertEqual(assistant.calls, 1)
+            judge.fail = "format"
+            agg = run(**kwargs)["datasets"]["factual"]
+            self.assertEqual((agg["evaluation_errors"], agg["generation_errors"]), (3, 0))
+            self.assertNotIn("answer_correctness", agg)
+            self.assertEqual(assistant.calls, 3)
+            predictions = runs / "judge" / "predictions.jsonl"
+            before = predictions.read_bytes()
+            judge.fail = None
+            with patch.dict(os.environ, {"BENCH_RETRY_JUDGE_ERRORS": "1"}):
+                recovered = run(**kwargs)["datasets"]["factual"]
+            self.assertEqual((recovered["evaluation_errors"], recovered["answer_correctness"]), (0, 1.0))
+            self.assertEqual(run(**kwargs)["datasets"]["factual"], recovered)
+            self.assertEqual(assistant.calls, 3)
+            self.assertEqual(predictions.read_bytes(), before)
+
+    def test_strict_stops_after_three_transient_examples(self):
+        out = Path(self.tmp.name) / "transient-release"
+        build_release(self.corpus, _verified_set(self.corpus), {}, out, require_review=False)
+        runs = Path(self.tmp.name) / "transient-runs"
+
+        class Assistant:
+            uses_retrieval = False
+
+            def answer(self, question, *, top_k):
+                raise LLMTransientError("timeout")
+
+        with patch.dict(os.environ, {"BENCH_STRICT_RUN": "1"}):
+            with self.assertRaisesRegex(SystemExit, "три последовательных"):
+                run(assistant_spec="x", assistant_id="a", datasets=["factual", "scope"], split="dev",
+                    corpus=self.corpus, release_dir=out, runs_dir=runs, run_id="transient",
+                    assistant_obj=Assistant())
+        rows = read_jsonl(runs / "transient" / "predictions.jsonl")
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(all(r["technical_error"] == "llm_transient" for r in rows))
+
+    def test_strict_resume_rejects_changed_config_and_partial_record(self):
+        out = Path(self.tmp.name) / "strict-release"
+        build_release(self.corpus, _verified_set(self.corpus), {}, out, require_review=False)
+        from src.benchmark.reference_assistants import AbstainAssistant
+        runs = Path(self.tmp.name) / "strict-runs"
+        kw = dict(assistant_spec="x", assistant_id="a", datasets=["factual"], split="dev", corpus=self.corpus,
+                  judge=Judge(FakeClient()), release_dir=out, runs_dir=runs, assistant_obj=AbstainAssistant(),
+                  run_id="resume")
+        with patch.dict(os.environ, {"BENCH_STRICT_RUN": "1"}):
+            run(**kw)
+            run(**kw)
+            with self.assertRaises(SystemExit):
+                run(**kw, top_k=3)
+            with (runs / "resume" / "predictions.jsonl").open("a") as f:
+                f.write('{')
+            with self.assertRaises(SystemExit):
+                run(**kw)
+
     def test_build_split_and_run(self):
         out = Path(self.tmp.name) / "release"
         manifest = build_release(self.corpus, _verified_set(self.corpus), {}, out, require_review=False)
@@ -220,6 +361,33 @@ class BuildRunTests(CorpusTests):
 
 
 class MetricTests(unittest.TestCase):
+    def test_evidence_ndcg_matching(self):
+        import math
+        def item(start, end=None, doc="d"):
+            return {"document_id": doc, "page_start": start, "page_end": end or start}
+        one = [item(2)]
+        two = [item(2), item(4)]
+        score = lambda src, ev, k=5: retrieval_metrics(src, ev, k)["ndcg_at_k"]
+        self.assertAlmostEqual(score([item(2)], one), 1.0)  # ideal
+        self.assertEqual(score([item(1), item(3)], one), 0.0)
+        self.assertAlmostEqual(score([item(2), item(2)], one), 1.0)
+        self.assertAlmostEqual(score([item(2), item(4)], two), 1.0)
+        self.assertAlmostEqual(score([item(2), item(2), item(4)], two),
+                               (1 + 1 / math.log2(4)) / (1 + 1 / math.log2(3)))
+        # First chunk matches both evidence ranges; the second matches only the first.
+        self.assertAlmostEqual(score([item(3), item(1)], [item(1, 3), item(3, 5)]), 1.0)
+        self.assertAlmostEqual(score([item(3), item(3)], [item(1, 3), item(3, 5)]), 1.0)
+        duplicate = {**item(3), "chunk_id": "same"}
+        self.assertAlmostEqual(score([duplicate, duplicate], [item(1, 3), item(3, 5)]),
+                               1 / (1 + 1 / math.log2(3)))
+        # Exhaustive short rankings exercise duplicates, overlaps and unmatched documents.
+        from itertools import product
+        candidates = [item(1), item(3), item(5), item(7), item(3, doc="other")]
+        for ranking in product(candidates, repeat=3):
+            value = score(list(ranking), [item(1, 3), item(3, 5)])
+            self.assertGreaterEqual(value, 0.0)
+            self.assertLessEqual(value, 1.0)
+
     def test_retrieval_metrics(self):
         ev = [{"document_id": "d", "page_start": 5, "page_end": 6}, {"document_id": "d", "page_start": 20, "page_end": 20}]
         src = [{"document_id": "d", "page_start": 1, "page_end": 1}, {"document_id": "d", "page_start": 6, "page_end": 7}]
@@ -244,6 +412,81 @@ class MetricTests(unittest.TestCase):
 
 
 class LLMClientTests(unittest.TestCase):
+    def test_gpt_oss_length_retry_uses_low_once(self):
+        import io
+        cfg = LLMConfig(base_url="https://example.invalid", model="gpt-oss:20b", api_key="x", think=None)
+        def response(content, reason):
+            data = {"message": {"content": content}, "done_reason": reason}
+            return io.BytesIO(json.dumps(data).encode())
+        client = LLMClient(cfg, cache_dir=None)
+        with patch("urllib.request.urlopen", side_effect=[response("", "length"), response('{"ok":true}', "stop")]) as req:
+            self.assertEqual(client.chat_json("system", "user"), {"ok": True})
+        bodies = [json.loads(call.args[0].data) for call in req.call_args_list]
+        self.assertNotIn("think", bodies[0])
+        self.assertEqual(bodies[1]["think"], "low")
+        self.assertEqual(bodies[1]["options"]["num_predict"], 2048)
+        self.assertEqual(bodies[0]["messages"], bodies[1]["messages"])
+
+    def test_gpt_oss_stop_retries_invalid_json_and_schema_only_once(self):
+        import io
+        cfg = LLMConfig(base_url="https://example.invalid", model="gpt-oss:120b", api_key="private-secret")
+        def response(content):
+            return io.BytesIO(json.dumps({"message": {"content": content}, "done_reason": "stop",
+                                          "prompt_eval_count": 8, "eval_count": 9}).encode())
+        with tempfile.TemporaryDirectory() as tmp:
+            usage = Path(tmp) / "usage.jsonl"
+            with patch.dict(os.environ, {"BENCH_USAGE_LOG": str(usage)}), \
+                 patch("urllib.request.urlopen", side_effect=[response("Bearer private-secret"), response("{}")]) as req:
+                with self.assertRaises(LLMFormatError):
+                    LLMClient(cfg, cache_dir=None).chat_json("s", "u", validator=lambda v: "answer" in v)
+            self.assertEqual(req.call_count, 2)
+            diagnostics = usage.with_name("invalid_responses.jsonl")
+            self.assertNotIn("private-secret", diagnostics.read_text())
+            rows = read_jsonl(diagnostics)
+            self.assertEqual([(r["retry"], r["done_reason"], r["output_tokens"]) for r in rows],
+                             [(False, "stop", 9), (True, "stop", 9)])
+
+    def test_strict_http_error_respects_retry_and_quota(self):
+        import io
+        import urllib.error
+        cfg = LLMConfig(base_url="https://example.invalid", model="fake", api_key="secret")
+        for status, body, calls, failure in (
+            (429, b"rate limit", 1, LLMError), (401, b"unauthorized", 1, LLMError),
+            (503, b"credits exhausted", 1, LLMError), (503, b"unavailable", 2, LLMTransientError),
+        ):
+            def error(*args, **kwargs):
+                raise urllib.error.HTTPError(cfg.base_url, status, "error", {}, io.BytesIO(body))
+            with self.subTest(status=status, body=body), patch.dict(os.environ, {"BENCH_STRICT_RUN": "1"}), \
+                 patch("urllib.request.urlopen", side_effect=error) as request, patch("time.sleep") as delay:
+                with self.assertRaises(failure):
+                    LLMClient(cfg, cache_dir=None).chat_json("s", "u")
+                self.assertEqual(request.call_count, calls)
+                self.assertEqual(delay.call_count, calls - 1)
+
+    def test_transport_timeout_then_success(self):
+        import io
+        cfg = LLMConfig(base_url="https://example.invalid", model="gemma4:31b", api_key="x")
+        success = io.BytesIO(b'{"message":{"content":"{}"}}')
+        with patch.dict(os.environ, {"BENCH_STRICT_RUN": "1"}), \
+             patch("urllib.request.urlopen", side_effect=[TimeoutError(), success]) as req, \
+             patch("time.sleep") as delay:
+            self.assertEqual(LLMClient(cfg, cache_dir=None).chat_json("s", "u"), {})
+        self.assertEqual(req.call_count, 2)
+        delay.assert_called_once_with(2)
+
+    def test_judge_retries_invalid_json_and_schema(self):
+        import io
+        cfg = LLMConfig(base_url="https://example.invalid", model="gemma4:31b", api_key="x")
+        def response(content):
+            return io.BytesIO(json.dumps({"message":{"content":content}}).encode())
+        judge = Judge(LLMClient(cfg, cache_dir=None))
+        with patch("urllib.request.urlopen", side_effect=[response("broken"), response('{"claims": []}')]) as req:
+            self.assertEqual(judge.faithfulness("q", "a", ["c"]), {"claims": []})
+            self.assertEqual(req.call_args_list[0].args[0].data, req.call_args_list[1].args[0].data)
+        with patch("urllib.request.urlopen", side_effect=[response("{}"), response("{}")]):
+            with self.assertRaisesRegex(LLMFormatError, "faithfulness"):
+                judge.faithfulness("q", "a", ["c"])
+
     def test_http_json_and_cache(self):
         self.assertEqual(extract_json('<think>x</think>```json\n{"a": 1}\n```'), {"a": 1})
         srv = serve(0)

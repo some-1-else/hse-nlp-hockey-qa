@@ -6,7 +6,10 @@ import csv
 import datetime as dt
 import importlib
 import inspect
+import importlib.metadata
+import hashlib
 import json
+import os
 import platform
 import subprocess
 import sys
@@ -15,7 +18,7 @@ from pathlib import Path
 
 from .config import BENCH_RELEASE_DIR, DATASETS, RESULTS_DIR, RUNS_DIR, ROOT
 from .corpus import Corpus, read_jsonl, sha256_file
-from .llm import LLMError
+from .llm import LLMError, LLMFormatError, LLMTransientError
 from .metrics import LOWER_IS_BETTER, PRIMARY, REPORTED, aggregate, compute_example_metrics, normalize_answer
 
 
@@ -56,6 +59,19 @@ def _git_commit() -> str | None:
                                        stderr=subprocess.DEVNULL).strip()
     except Exception:
         return None
+
+
+def _write_json(path: Path, value: dict, *, durable: bool = False) -> None:
+    text = json.dumps(value, ensure_ascii=False, indent=2)
+    if not durable:
+        path.write_text(text, encoding="utf-8")
+        return
+    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with temp.open("w", encoding="utf-8") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(temp, path)
 
 
 def run(
@@ -110,57 +126,150 @@ def run(
         "python": platform.python_version(),
         "started_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
     }
-    (out_dir / "config.json").write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+    strict = os.environ.get("BENCH_STRICT_RUN") == "1"
+    config_path = out_dir / "config.json"
     pred_path = out_dir / "predictions.jsonl"
+    if strict:
+        code = sorted(ROOT.glob("src/**/*.py")) + [ROOT / "scripts/run_final_all.sh"]
+        config["source_sha256"] = {str(p.relative_to(ROOT)): sha256_file(p) for p in code}
+        config["dataset_sha256"] = {ds: sha256_file(release_dir / ds / f"{split}.jsonl") for ds in datasets}
+        config["packages"] = sorted(f"{d.metadata['Name']}=={d.version}" for d in importlib.metadata.distributions())
+        e5_dir = os.environ.get("HOCKEY_E5_DIR")
+        if e5_dir:
+            config["encoder_sha256"] = {name: sha256_file(Path(e5_dir) / name)
+                                        for name in ("tokenizer.json", "model_qint8_avx512_vnni.onnx")}
+        if config_path.exists():
+            previous = json.loads(config_path.read_text(encoding="utf-8"))
+            comparable = lambda c: {k: v for k, v in c.items() if k not in ("started_at", "finished_at")}
+            if comparable(previous) != comparable(config):
+                raise SystemExit("Конфигурация запуска изменилась: возобновление запрещено")
+            config = previous
+            config.pop("finished_at", None)
+        elif pred_path.exists():
+            raise SystemExit("Найдены predictions без config.json: возобновление запрещено")
+    _write_json(config_path, config, durable=strict)
     done = {}
     if pred_path.exists():  # продолжение прерванного запуска
+        if strict and pred_path.stat().st_size and not pred_path.read_bytes().endswith(b"\n"):
+            raise SystemExit("Неполная последняя строка predictions: требуется ручная проверка")
         for r in read_jsonl(pred_path):
+            key = (r["dataset_id"], r["example_id"])
+            format_failure = (r.get("technical_error") in ("llm_format", "llm_transient") and bool(r.get("error"))
+                              and "response" not in r and r.get("metrics") == {})
+            valid = (not r.get("error") and not r.get("technical_error")
+                     and isinstance(r.get("response"), dict))
+            evaluation_failure = (valid and r.get("judge_error") and r.get("metrics") == {}
+                                  and r.get("evaluation_error") in ("llm_format", "llm_transient"))
+            if strict and (key in done or not (format_failure or valid and not r.get("judge_error") or evaluation_failure)
+                           or r.get("run_id") != run_id or r.get("assistant_id") != assistant_id or r.get("split") != split):
+                raise SystemExit("Несовместимая, дублирующаяся или ошибочная запись predictions")
             done[(r["dataset_id"], r["example_id"])] = r
+        if strict:
+            expected = {(ds, ex["example_id"]) for ds in datasets
+                        for ex in load_examples(ds, split, release_dir)[:limit or None]}
+            if not set(done).issubset(expected):
+                raise SystemExit("В predictions есть записи вне выбранного набора")
     summary = {}
+    transient_streak = 0
+    retry_judge = os.environ.get("BENCH_RETRY_JUDGE_ERRORS") == "1"
     with open(pred_path, "a", encoding="utf-8") as fh:
         for ds in datasets:
-            examples = load_examples(ds, split, release_dir)[: limit or None]
+            examples = load_examples(ds, split, release_dir)[:limit or None]
             records = []
             for i, ex in enumerate(examples, 1):
                 key = (ds, ex["example_id"])
-                if key in done:
-                    records.append(done[key])
+                tag = hashlib.sha256(json.dumps(key).encode()).hexdigest()
+                pending = out_dir / "pending_answers" / f"{tag}.json"
+                recovery = out_dir / "recovered_evaluations" / f"{tag}.json"
+                saved = done.get(key)
+                if saved and recovery.exists():
+                    fixed = json.loads(recovery.read_text(encoding="utf-8"))
+                    if (not saved.get("judge_error") or fixed.get("response") != saved.get("response")
+                        or any(fixed.get(field) != saved.get(field) for field in
+                               ("run_id", "assistant_id", "dataset_id", "example_id", "split"))
+                        or fixed.get("error") or fixed.get("judge_error") or not isinstance(fixed.get("metrics"), dict)):
+                        raise SystemExit("Несовместимая запись переоценки")
+                    records.append(fixed)
+                    continue
+                rejudge = bool(saved and saved.get("judge_error") and retry_judge)
+                if saved and not rejudge:
+                    records.append(saved)
                     continue
                 rec = {
                     "run_id": run_id, "assistant_id": assistant_id, "dataset_id": ds,
                     "example_id": ex["example_id"], "split": split, "question_type": ex.get("question_type"),
                     "latency_ms": None, "metrics": {}, "error": None,
                 }
-                t0 = time.perf_counter()
-                try:
-                    ans = normalize_answer(answer_fn(ex["question"], top_k=top_k))
+                transient = False
+                if rejudge:
+                    rec.update(response=saved["response"], latency_ms=saved["latency_ms"])
+                elif pending.exists():
+                    stored = json.loads(pending.read_text(encoding="utf-8"))
+                    if (any(stored.get(k) != v for k, v in rec.items() if k != "latency_ms")
+                        or not isinstance(stored.get("response"), dict)):
+                        raise SystemExit("Несовместимый сохранённый ответ")
+                    rec = stored
+                else:
+                    t0 = time.perf_counter()
+                    try:
+                        rec["response"] = normalize_answer(answer_fn(ex["question"], top_k=top_k))
+                    except (LLMFormatError, LLMTransientError) as exc:
+                        transient = isinstance(exc, LLMTransientError)
+                        rec["error"] = str(exc)
+                        rec["technical_error"] = "llm_transient" if transient else "llm_format"
+                        print(f"Технический сбой генерации: {assistant_id} {ds} {ex['example_id']}: {exc}", file=sys.stderr)
+                    except Exception as exc:
+                        if strict:
+                            raise SystemExit(f"Остановка: ассистент {assistant_id} {ds} {ex['example_id']}: {exc if isinstance(exc, LLMError) else type(exc).__name__}") from exc
+                        rec["error"] = f"{type(exc).__name__}: {exc}"
                     rec["latency_ms"] = round((time.perf_counter() - t0) * 1000)
-                    rec["response"] = ans
-                except Exception as exc:  # ошибка исполнения ассистента — отдельно в протоколе
-                    rec["latency_ms"] = round((time.perf_counter() - t0) * 1000)
-                    rec["error"] = f"{type(exc).__name__}: {exc}"
+                    if strict and rec["error"] is None and judge is not None:
+                        pending.parent.mkdir(exist_ok=True)
+                        _write_json(pending, rec, durable=True)
                 if rec["error"] is None:
                     try:
                         rec["metrics"], rec["judge"] = compute_example_metrics(
                             ex, rec["response"], k=top_k, uses_retrieval=uses_retrieval, doc_org=doc_org,
                             judge=judge, source_texts=source_texts, faithfulness=faithfulness,
                         )
-                    except LLMError as exc:
-                        if "недоступна" in str(exc):
-                            raise SystemExit(f"Судья недоступен, прогон остановлен (можно продолжить тем же --run-id): {exc}")
-                        rec["judge_error"] = f"{type(exc).__name__}: {exc}"
+                    except (LLMFormatError, LLMTransientError) as exc:
+                        transient = isinstance(exc, LLMTransientError)
+                        rec["judge_error"] = str(exc)
+                        rec["evaluation_error"] = "llm_transient" if transient else "llm_format"
+                        print(f"Технический сбой оценки: {assistant_id} {ds} {ex['example_id']}: {exc}", file=sys.stderr)
                     except Exception as exc:
+                        if strict or isinstance(exc, LLMError):
+                            raise SystemExit(f"Остановка: судья {ds} {ex['example_id']}: {exc if isinstance(exc, LLMError) else type(exc).__name__}") from exc
                         rec["judge_error"] = f"{type(exc).__name__}: {exc}"
-                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                fh.flush()
-                records.append(rec)
+                if rejudge:
+                    if rec.get("judge_error"):
+                        records.append(saved)
+                    else:
+                        recovery.parent.mkdir(exist_ok=True)
+                        _write_json(recovery, rec, durable=strict)
+                        records.append(rec)
+                else:
+                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                    fh.flush()
+                    if strict:
+                        os.fsync(fh.fileno())
+                    pending.unlink(missing_ok=True)
+                    records.append(rec)
+                transient_streak = transient_streak + 1 if transient else 0
+                if strict and transient_streak >= 3:
+                    raise SystemExit("Остановка: три последовательных примера с исчерпанными сетевыми повторами")
                 print(f"  {assistant_id} {ds} {i}/{len(examples)}", file=sys.stderr, end="\r", flush=True)
             print(file=sys.stderr)
-            summary[ds] = aggregate(records, ds)
+            agg = aggregate(records, ds)
+            errors = sum(bool(r.get("error") or r.get("judge_error")) for r in records)
+            agg.update(expected=len(examples), technical_errors=errors, successful=len(records) - errors,
+                       generation_errors=sum(bool(r.get("error")) for r in records),
+                       evaluation_errors=sum(bool(r.get("judge_error")) for r in records))
+            summary[ds] = agg
     config["finished_at"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
-    (out_dir / "config.json").write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+    _write_json(config_path, config, durable=strict)
     result = {"run_id": run_id, "assistant_id": assistant_id, "split": split, "top_k": top_k, "datasets": summary}
-    (out_dir / "summary.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    _write_json(out_dir / "summary.json", result, durable=strict)
     return result
 
 
@@ -178,19 +287,40 @@ def summarize(runs_dir: Path = RUNS_DIR, results_dir: Path = RESULTS_DIR, split:
             if prev is None or cfg.get("finished_at", "") >= prev["finished_at"]:
                 latest[key] = {"finished_at": cfg.get("finished_at", ""), "run_id": s["run_id"],
                                "top_k": s["top_k"], **agg}
+    for agg in latest.values():
+        agg.setdefault("expected", agg["n"])
+        agg.setdefault("technical_errors", agg["errors"])
+        agg.setdefault("generation_errors", agg["errors"])
+        agg.setdefault("evaluation_errors", 0)
+        agg.setdefault("successful", agg["n"] - agg["technical_errors"])
+        expected = agg["expected"]
+        agg["coverage"] = agg["n"] / expected if expected else None
+        agg["success_rate"] = agg["successful"] / expected if expected else None
     results_dir.mkdir(parents=True, exist_ok=True)
     long_path = results_dir / "summary_long.csv"
     with open(long_path, "w", encoding="utf-8", newline="") as fh:
         w = csv.writer(fh)
-        w.writerow(["assistant_id", "dataset_id", "split", "run_id", "top_k", "n", "errors", "metric", "value", "n_valid"])
+        w.writerow(["assistant_id", "dataset_id", "split", "run_id", "top_k", "n", "errors", "metric", "value", "n_valid",
+                    "expected", "technical_errors", "successful", "coverage", "success_rate",
+                    "generation_errors", "evaluation_errors"])
         for (aid, ds, sp), agg in sorted(latest.items()):
             for metric in REPORTED.get(ds, []):
                 w.writerow([aid, ds, sp, agg["run_id"], agg["top_k"], agg["n"], agg["errors"], metric,
-                            agg.get(metric), agg.get(f"{metric}__n")])
+                            agg.get(metric), agg.get(f"{metric}__n"), agg["expected"], agg["technical_errors"],
+                            agg["successful"], agg["coverage"], agg["success_rate"],
+                            agg["generation_errors"], agg["evaluation_errors"]])
     # Матрица по главным метрикам.
     assistants = sorted({k[0] for k in latest})
     splits = sorted({k[2] for k in latest})
-    lines = []
+    lines = ["Метрики качества рассчитаны по доступным валидным оценкам. "
+             "Полнота и доля успешных ответов рассчитаны от всей выбранной выборки.\n",
+             "| Сплит | Ассистент | Набор | Обработано / всего | Технические ошибки | Генерация | Оценка | Успешные / всего |",
+             "|---|---|---|---:|---:|---:|---:|---:|"]
+    for (aid, ds, sp), agg in sorted(latest.items()):
+        rate = f"{agg['success_rate']:.1%}" if agg["success_rate"] is not None else "—"
+        lines.append(f"| {sp} | {aid} | {ds} | {agg['n']}/{agg['expected']} | "
+                     f"{agg['technical_errors']} | {agg['generation_errors']} | {agg['evaluation_errors']} | {agg['successful']}/{agg['expected']} ({rate}) |")
+    lines.append("")
     for sp in splits:
         lines.append(f"## Split: {sp}\n")
         header = ["Ассистент"] + [f"{DATASETS[d].title} · {PRIMARY[d]}" for d in DATASETS]
